@@ -3,6 +3,16 @@ import QuartzCore
 
 @MainActor
 private final class OverlayWindow: NSWindow {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    func align(to rect: NSRect, at target: NSWindow.Level) {
+        level = target
+        if frame != rect { setFrame(rect, display: true) }
+        orderFrontRegardless()
+        if frame != rect { setFrame(rect, display: true) }
+    }
+
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         return frameRect
     }
@@ -10,7 +20,10 @@ private final class OverlayWindow: NSWindow {
 
 @MainActor
 final class NotchOverlayController {
-    private static let barOverlap: CGFloat = 1.0
+    // Şerit uygulama pencerelerinin ve sistem menülerinin altında kalır.
+    private static let barLevel = NSWindow.Level(
+        rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1
+    )
 
     private static let overlayWindowLevel = NSWindow.Level(
         rawValue: Int(CGWindowLevelForKey(.mainMenuWindow)) - 1
@@ -35,47 +48,21 @@ final class NotchOverlayController {
     ]
 
     @MainActor
-    private final class BottomCornerBox {
-        let window: OverlayWindow
-        let shapeLayer: CAShapeLayer
-        var renderedRadius: CGFloat = -1
-
-        init(window: OverlayWindow, shapeLayer: CAShapeLayer) {
-            self.window = window
-            self.shapeLayer = shapeLayer
-        }
-
-        func tearDown() {
-            window.orderOut(nil)
-        }
-    }
-
-    @MainActor
     private final class ScreenOverlay {
         let window: OverlayWindow
-        let shapeLayer: CAShapeLayer
-        var renderedWidth: CGFloat = -1
-        var renderedBarHeight: CGFloat = -1
-        var renderedCornerRadius: CGFloat = -1
-        var renderedRoundedCorners: Bool = false
+        var corners: [OverlayWindow] = []
 
-        var bottomLeftCorner: BottomCornerBox?
-        var bottomRightCorner: BottomCornerBox?
-
-        init(window: OverlayWindow, shapeLayer: CAShapeLayer) {
+        init(window: OverlayWindow) {
             self.window = window
-            self.shapeLayer = shapeLayer
         }
 
-        func removeBottomCorners() {
-            bottomLeftCorner?.tearDown()
-            bottomLeftCorner = nil
-            bottomRightCorner?.tearDown()
-            bottomRightCorner = nil
+        func removeCorners() {
+            for corner in corners { corner.orderOut(nil) }
+            corners.removeAll()
         }
 
         func tearDown() {
-            removeBottomCorners()
+            removeCorners()
             window.orderOut(nil)
         }
     }
@@ -119,265 +106,69 @@ final class NotchOverlayController {
     }
 
     private func configureOverlay(for screen: NSScreen, displayID: CGDirectDisplayID) {
-        let roundedCorners = Preferences.roundedCornersEnabled
-        let cornerRadius = Preferences.cornerSize.radius
-        let baseBarHeight = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
+        let bounds = screen.frame
+        let inset = screen.safeAreaInsets.top
+        let height = inset > 0 ? inset : NSStatusBar.system.thickness
+        let rect = NSRect(x: bounds.minX, y: bounds.maxY - height,
+                          width: bounds.width, height: height)
+        let overlay = overlays[displayID] ?? ScreenOverlay(window: Self.makeWindow(frame: rect))
+        overlays[displayID] = overlay
+        overlay.window.align(to: rect, at: Self.barLevel)
 
-        // 1pt dikey taşma ile menü çubuğu alt sınırında ya da köşe birleşiminde boşluk (seam) kalmasını önle.
-        let effectiveBarHeight = roundedCorners ? (baseBarHeight + Self.barOverlap) : baseBarHeight
-        let extraCornerHeight = roundedCorners ? cornerRadius : 0.0
-        let totalHeight = effectiveBarHeight + extraCornerHeight
-        let y = screen.frame.maxY - totalHeight
-        let width = screen.frame.width
-
-        let rect = NSRect(
-            x: screen.frame.minX,
-            y: y,
-            width: width,
-            height: totalHeight
-        )
-
-        let overlay: ScreenOverlay
-        if let existing = overlays[displayID] {
-            overlay = existing
-            if overlay.window.level != Self.overlayWindowLevel {
-                overlay.window.level = Self.overlayWindowLevel
-            }
-            if overlay.window.frame != rect {
-                overlay.window.setFrame(rect, display: true)
-            }
-            if !overlay.window.isVisible {
-                overlay.window.orderFrontRegardless()
-                overlay.window.setFrame(rect, display: true)
-            }
-        } else {
-            overlay = Self.makeTopOverlay(frame: rect)
-            overlays[displayID] = overlay
+        guard Preferences.roundedCornersEnabled else {
+            overlay.removeCorners()
+            return
         }
 
-        let needsPathUpdate =
-            overlay.renderedWidth != width ||
-            overlay.renderedBarHeight != effectiveBarHeight ||
-            overlay.renderedCornerRadius != cornerRadius ||
-            overlay.renderedRoundedCorners != roundedCorners
-
-        if needsPathUpdate {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            overlay.shapeLayer.contentsScale = screen.backingScaleFactor
-            overlay.shapeLayer.frame = CGRect(origin: .zero, size: rect.size)
-            overlay.shapeLayer.path = Self.makeTopOverlayPath(
-                width: width,
-                effectiveBarHeight: effectiveBarHeight,
-                cornerRadius: cornerRadius,
-                roundedCorners: roundedCorners
-            )
-            CATransaction.commit()
-
-            overlay.renderedWidth = width
-            overlay.renderedBarHeight = effectiveBarHeight
-            overlay.renderedCornerRadius = cornerRadius
-            overlay.renderedRoundedCorners = roundedCorners
-        }
-
-        if roundedCorners {
-            configureBottomCorners(for: overlay, screen: screen, cornerRadius: cornerRadius)
-        } else {
-            overlay.removeBottomCorners()
-        }
-    }
-
-    private func configureBottomCorners(
-        for overlay: ScreenOverlay,
-        screen: NSScreen,
-        cornerRadius: CGFloat
-    ) {
-        let screenFrame = screen.frame
-        let scale = screen.backingScaleFactor
-
-        let leftRect = NSRect(
-            x: screenFrame.minX,
-            y: screenFrame.minY,
-            width: cornerRadius,
-            height: cornerRadius
-        )
-        let rightRect = NSRect(
-            x: screenFrame.maxX - cornerRadius,
-            y: screenFrame.minY,
-            width: cornerRadius,
-            height: cornerRadius
-        )
-
-        if let leftBox = overlay.bottomLeftCorner {
-            Self.updateBottomCornerBox(
-                leftBox,
-                frame: leftRect,
-                cornerRadius: cornerRadius,
-                scale: scale,
-                isLeft: true
-            )
-        } else {
-            let leftBox = Self.makeBottomCornerBox(
-                frame: leftRect,
-                cornerRadius: cornerRadius,
-                scale: scale,
-                isLeft: true
-            )
-            overlay.bottomLeftCorner = leftBox
-        }
-
-        if let rightBox = overlay.bottomRightCorner {
-            Self.updateBottomCornerBox(
-                rightBox,
-                frame: rightRect,
-                cornerRadius: cornerRadius,
-                scale: scale,
-                isLeft: false
-            )
-        } else {
-            let rightBox = Self.makeBottomCornerBox(
-                frame: rightRect,
-                cornerRadius: cornerRadius,
-                scale: scale,
-                isLeft: false
-            )
-            overlay.bottomRightCorner = rightBox
-        }
-    }
-
-    private static func makeBottomCornerBox(
-        frame: NSRect,
-        cornerRadius: CGFloat,
-        scale: CGFloat,
-        isLeft: Bool
-    ) -> BottomCornerBox {
-        let (window, shapeLayer) = makeLayerWindow(frame: frame)
-
+        // Her köşe ayrı ve saydamdır. Üst köşeler şeridin altından başlar.
+        let radius = Preferences.cornerSize.radius
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        shapeLayer.contentsScale = scale
-        shapeLayer.frame = CGRect(origin: .zero, size: frame.size)
-        shapeLayer.path = makeBottomCornerPath(cornerRadius: cornerRadius, isLeft: isLeft)
-        CATransaction.commit()
-
-        window.setFrame(frame, display: true)
-        window.orderFrontRegardless()
-        window.setFrame(frame, display: true)
-
-        let box = BottomCornerBox(window: window, shapeLayer: shapeLayer)
-        box.renderedRadius = cornerRadius
-        return box
-    }
-
-    private static func updateBottomCornerBox(
-        _ box: BottomCornerBox,
-        frame: NSRect,
-        cornerRadius: CGFloat,
-        scale: CGFloat,
-        isLeft: Bool
-    ) {
-        if box.window.level != overlayWindowLevel {
-            box.window.level = overlayWindowLevel
-        }
-        if box.window.frame != frame {
-            box.window.setFrame(frame, display: true)
-        }
-        if box.renderedRadius != cornerRadius {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            box.shapeLayer.contentsScale = scale
-            box.shapeLayer.frame = CGRect(origin: .zero, size: frame.size)
-            box.shapeLayer.path = makeBottomCornerPath(cornerRadius: cornerRadius, isLeft: isLeft)
-            CATransaction.commit()
-            box.renderedRadius = cornerRadius
-        }
-        if !box.window.isVisible {
-            box.window.orderFrontRegardless()
-            box.window.setFrame(frame, display: true)
+        defer { CATransaction.commit() }
+        for index in 0..<4 {
+            let left = index.isMultiple(of: 2)
+            let top = index >= 2
+            let frame = NSRect(x: left ? bounds.minX : bounds.maxX - radius,
+                               y: top ? rect.minY - radius : bounds.minY,
+                               width: radius, height: radius)
+            if overlay.corners.count == index {
+                overlay.corners.append(Self.makeWindow(frame: frame, corner: true))
+            }
+            let corner = overlay.corners[index]
+            let shape = CAShapeLayer()
+            shape.actions = Self.disabledLayerActions
+            shape.contentsScale = screen.backingScaleFactor
+            shape.frame = CGRect(origin: .zero, size: frame.size)
+            shape.fillColor = NSColor.black.cgColor
+            let path = Self.makeBottomCornerPath(cornerRadius: radius, isLeft: left)
+            var flip = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: radius)
+            shape.path = top ? path.copy(using: &flip) : path
+            corner.contentView?.layer?.sublayers = [shape]
+            corner.align(to: frame, at: Self.overlayWindowLevel)
         }
     }
 
-    private static func makeTopOverlay(frame: NSRect) -> ScreenOverlay {
-        let (window, shapeLayer) = makeLayerWindow(frame: frame)
-        window.setFrame(frame, display: true)
-        window.orderFrontRegardless()
-        window.setFrame(frame, display: true)
-        return ScreenOverlay(window: window, shapeLayer: shapeLayer)
-    }
-
-    private static func makeLayerWindow(frame: NSRect) -> (OverlayWindow, CAShapeLayer) {
+    private static func makeWindow(frame: NSRect, corner: Bool = false) -> OverlayWindow {
         let window = OverlayWindow(
             contentRect: frame,
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
-        window.isOpaque = false
-        window.backgroundColor = .clear
+        window.isOpaque = !corner
+        window.backgroundColor = corner ? .clear : .black
         window.hasShadow = false
         window.ignoresMouseEvents = true
-        window.level = overlayWindowLevel
         window.collectionBehavior = overlayCollectionBehavior
         window.canHide = false
         window.hidesOnDeactivate = false
         window.isReleasedWhenClosed = false
         window.animationBehavior = .none
 
-        let contentView = NSView(frame: NSRect(origin: .zero, size: frame.size))
-        contentView.autoresizingMask = [.width, .height]
-        contentView.wantsLayer = true
-        window.contentView = contentView
-        contentView.wantsLayer = true
-
-        let shapeLayer = CAShapeLayer()
-        shapeLayer.actions = disabledLayerActions
-        shapeLayer.fillColor = NSColor.black.cgColor
-        shapeLayer.frame = CGRect(origin: .zero, size: frame.size)
-        contentView.layer?.actions = disabledLayerActions
-        contentView.layer?.addSublayer(shapeLayer)
-
-        return (window, shapeLayer)
-    }
-
-    private static func makeTopOverlayPath(
-        width: CGFloat,
-        effectiveBarHeight: CGFloat,
-        cornerRadius: CGFloat,
-        roundedCorners: Bool
-    ) -> CGPath {
-        guard roundedCorners else {
-            return CGPath(
-                rect: CGRect(x: 0, y: 0, width: width, height: effectiveBarHeight),
-                transform: nil
-            )
+        if corner {
+            window.contentView?.wantsLayer = true
         }
-
-        let r = cornerRadius
-        let topY = r + effectiveBarHeight
-        let path = CGMutablePath()
-
-        path.move(to: CGPoint(x: 0, y: 0))
-        path.addLine(to: CGPoint(x: 0, y: topY))
-        path.addLine(to: CGPoint(x: width, y: topY))
-        path.addLine(to: CGPoint(x: width, y: 0))
-        path.addArc(
-            center: CGPoint(x: width - r, y: 0),
-            radius: r,
-            startAngle: 0,
-            endAngle: .pi / 2,
-            clockwise: false
-        )
-        path.addLine(to: CGPoint(x: r, y: r))
-        path.addArc(
-            center: CGPoint(x: r, y: 0),
-            radius: r,
-            startAngle: .pi / 2,
-            endAngle: .pi,
-            clockwise: false
-        )
-        path.closeSubpath()
-
-        return path
+        return window
     }
 
     private static func makeBottomCornerPath(cornerRadius: CGFloat, isLeft: Bool) -> CGPath {
